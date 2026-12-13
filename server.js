@@ -493,6 +493,28 @@ async function fullStatus(){
 }
 
 const app=express();
+
+/* ---- access gate: the web UI + API require a Services Hub login (the hub_session cookie is host-scoped, so the browser
+   sends it here too). Only this HTTP layer is gated: audio (icecast, librespot, the stream pipeline, the watchdog)
+   and the scheduler never go through it. Logging out of the hub locks this console immediately. ---- */
+const HUB_PORT = process.env.HUB_PORT || 8090;
+const PUBLIC_PATHS = new Set(['/healthz','/manifest.json','/sw.js','/pwa.js','/favicon.svg','/apple-touch-icon.png','/icon-192.png','/icon-512.png','/icon-maskable-512.png']);
+async function hubCheck(cookie){
+  if(!cookie) return {ok:false};
+  try{
+    const r=await fetch(`http://127.0.0.1:${HUB_PORT}/api/auth/check`,{headers:{cookie},signal:AbortSignal.timeout(2500)});
+    return {ok:r.ok, renew:r.ok?(r.headers.getSetCookie?.()||[]):[]};
+  }catch(e){ return {ok:false}; }   // hub unreachable -> fail closed
+}
+app.use(async (req,res,next)=>{
+  if(PUBLIC_PATHS.has(req.path)) return next();
+  const c=await hubCheck(req.headers.cookie);
+  if(c.ok){ if(c.renew.length) res.append('Set-Cookie',c.renew); req.hubCookie=req.headers.cookie; return next(); }
+  if(req.path.startsWith('/api/')) return res.status(401).json({error:'Sign in to the Services Hub first'});
+  res.redirect(`http://${(req.headers.host||'').replace(/:\d+$/,'')}:${HUB_PORT}/?next=${encodeURIComponent('/go/audio-flow')}`);
+});
+app.get('/healthz',(req,res)=>res.type('text').send('ok'));
+
 app.use(express.json());
 app.use(express.static(path.join(__dirname,'public')));
 
@@ -502,16 +524,19 @@ app.get('/api/status', async (req,res)=>{ try{ res.json(await fullStatus()); }ca
 let sseStatusTimer=null;
 function sseWrite(res,frame){ if(res.writableEnded||res.destroyed){ sseClients.delete(res); return; } try{ res.write(frame); }catch(e){ sseClients.delete(res); } }
 function sseBroadcast(frame){ for(const res of sseClients) sseWrite(res,frame); }
+let sseAuthTimer=null;   // drop live event streams whose browser has signed out of the hub
+function sseAuthSweep(){ for(const c of [...sseClients]) hubCheck(c.hubCookie).then(r=>{ if(!r.ok){ sseClients.delete(c); try{c.end();}catch(e){} } }); }
 function sseEnsureTimers(){
   if(sseStatusTimer) return;
+  if(!sseAuthTimer) sseAuthTimer=setInterval(sseAuthSweep,15000);
   sseStatusTimer=setInterval(async ()=>{ if(!sseClients.size) return; let s; try{ s=await fullStatus(); }catch(e){ return; }
     sseBroadcast(`event: status\ndata: ${JSON.stringify(s)}\n\n`); },2500);
 }
-function sseStopTimers(){ if(sseStatusTimer){clearInterval(sseStatusTimer);sseStatusTimer=null;} }
+function sseStopTimers(){ if(sseStatusTimer){clearInterval(sseStatusTimer);sseStatusTimer=null;} if(sseAuthTimer){clearInterval(sseAuthTimer);sseAuthTimer=null;} }
 app.get('/api/stream',(req,res)=>{
   res.set({'Content-Type':'text/event-stream','Cache-Control':'no-cache',Connection:'keep-alive','X-Accel-Buffering':'no'});
   res.flushHeaders();
-  sseClients.add(res);
+  res.hubCookie=req.hubCookie; sseClients.add(res);
   sseEnsureTimers();
   fullStatus().then(s=>sseWrite(res,`event: status\ndata: ${JSON.stringify(s)}\n\n`)).catch(()=>{});  // immediate first frame
   req.on('close',()=>{ sseClients.delete(res); if(!sseClients.size) sseStopTimers(); });  // last viewer left -> stop the status timer
