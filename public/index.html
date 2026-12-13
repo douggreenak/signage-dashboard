@@ -1169,14 +1169,21 @@ function syncPickers(){
 document.querySelectorAll('.pl-picker').forEach(sel=>{           // programmatic .value sets don't fire 'change', so this only records explicit user picks
   sel.addEventListener('change',()=>setManual(sel.id, sel.value));
 });
+let plRetryT=null, plRetryN=0;
 async function loadPlaylists(){
+  clearTimeout(plRetryT);
   try{
     const r=await fetch('/api/playlists');
     if(r.status===401){setPickersMsg('<option value="">Connect Spotify to load playlists</option>');return;}
     if(!r.ok) throw 0;
     const j=await r.json(); playlists=j.playlists||[];
+    plRetryN=0;
     syncPickers(); renderPalette(); renderCols();   // playlists may arrive after the schedule loads — refresh the paint palette
-  }catch(e){ setPickersMsg('<option value="">Could not load playlists</option>'); }
+  }catch(e){
+    // a failed load must not leave the dropdowns dead until a manual page refresh: keep any list we already have, else retry with back-off
+    if(!playlists.length) setPickersMsg('<option value="">Could not load playlists — retrying…</option>');
+    plRetryT=setTimeout(loadPlaylists, Math.min(60000, 3000*Math.pow(2,plRetryN++)));
+  }
 }
 
 /* ===================== weekly playback timeline (drag-to-paint calendar) ===================== */
@@ -1519,7 +1526,7 @@ $('playbtn').onclick=async()=>{
   btn.disabled=false;
 };
 $('restartbtn').onclick=async()=>{
-  if(!confirm('Restart all services (Icecast, audio stream, and this dashboard)?\n\nAudio will drop for a few seconds.')) return;
+  if(!confirm('Restart the audio stream and this dashboard? (Icecast keeps running.)\n\nAudio will drop for a few seconds.')) return;
   const b=$('restartbtn'); b.disabled=true; toast('Restarting services…',6000);
   try{
     const r=await fetch('/api/restart-services',{method:'POST'}); const j=await r.json().catch(()=>({}));

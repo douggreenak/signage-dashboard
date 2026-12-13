@@ -55,7 +55,7 @@ function saveAudio(s){
     'NORMALIZE_PREGAIN='+s.pregain
   ].join('\n')+'\n';
   fs.mkdirSync(CONFIG_DIR,{recursive:true});
-  fs.writeFileSync(AUDIO_ENV, content, {mode:0o600});
+  writeFileAtomic(AUDIO_ENV, content, 0o600);
 }
 
 function sh(cmd, timeout=8000){
@@ -76,32 +76,52 @@ function authStatus(){
   if(!t || !t.refresh_token) return {connected:false};
   return {connected:true, scopes:t.scope||null, expires_at:t.expires_at||null};
 }
+let tokenInflight=null;
+function writeFileAtomic(file,data,mode){   // write+rename so a crash/power-cut mid-write can never leave a truncated file
+  const tmp=file+'.tmp-'+process.pid;
+  fs.writeFileSync(tmp,data,{mode}); fs.renameSync(tmp,file);
+}
 async function getAccessToken(){
   if(accessTok && Date.now() < accessExp-60000) return accessTok;
-  const t=readTokenFile();
-  if(!t || !t.refresh_token){ const e=new Error('not-authenticated'); e.unlinked=true; throw e; }
-  const body=new URLSearchParams({grant_type:'refresh_token',refresh_token:t.refresh_token,client_id:CLIENT_ID});
-  const r=await fetch('https://accounts.spotify.com/api/token',
-    {method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body,signal:AbortSignal.timeout(15000)});
-  if(!r.ok){ const txt=await r.text(); const e=new Error('refresh-failed:'+r.status); e.body=txt.slice(0,160);
-    if(r.status===400) e.unlinked=true; throw e; }
-  const j=await r.json();
-  accessTok=j.access_token; accessExp=Date.now()+((j.expires_in||3600)*1000);
-  const merged=Object.assign({},t,j); if(!j.refresh_token) merged.refresh_token=t.refresh_token;
-  merged.expires_at=new Date(accessExp).toISOString();
-  try{ fs.writeFileSync(TOKEN_FILE,JSON.stringify(merged),{mode:0o600}); }catch(e){}
-  return accessTok;
+  if(tokenInflight) return tokenInflight;          // concurrent callers share ONE refresh instead of racing N of them
+  tokenInflight=(async()=>{
+    const t=readTokenFile();
+    if(!t || !t.refresh_token){ const e=new Error('not-authenticated'); e.unlinked=true; throw e; }
+    const body=new URLSearchParams({grant_type:'refresh_token',refresh_token:t.refresh_token,client_id:CLIENT_ID});
+    const r=await fetch('https://accounts.spotify.com/api/token',
+      {method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body,signal:AbortSignal.timeout(15000)});
+    if(!r.ok){ const txt=await r.text().catch(()=>''); const e=new Error('refresh-failed:'+r.status); e.body=txt.slice(0,160);
+      // only a revoked/invalid grant means "unlinked"; a transient 400/5xx must not look like a logout
+      if(r.status===400 && /invalid_grant/.test(txt)) e.unlinked=true; throw e; }
+    const j=await r.json();
+    accessTok=j.access_token; accessExp=Date.now()+((j.expires_in||3600)*1000);
+    const merged=Object.assign({},t,j); if(!j.refresh_token) merged.refresh_token=t.refresh_token;
+    merged.expires_at=new Date(accessExp).toISOString();
+    try{ writeFileAtomic(TOKEN_FILE,JSON.stringify(merged),0o600); }catch(e){}
+    return accessTok;
+  })().finally(()=>{ tokenInflight=null; });
+  return tokenInflight;
 }
+/* Spotify call with resilience: one retry on network error / 5xx (idempotent GETs and the PUT/POST player
+   commands are all safe to repeat), a forced token refresh + retry on a 401, and the global 429 backoff. */
 async function api(pathq,{method='GET',body=null}={}){
   if(Date.now()<backoffUntil){ const e=new Error('rate-limited'); e.rate=true; throw e; }
-  const tok=await getAccessToken();
-  const headers={Authorization:'Bearer '+tok};
-  if(body) headers['Content-Type']='application/json';
-  const r=await fetch('https://api.spotify.com/v1'+pathq,
-    {method,headers,body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(12000)});
-  if(r.status===429){ const ra=parseInt(r.headers.get('retry-after')||'10',10);
-    backoffUntil=Date.now()+(ra+1)*1000; const e=new Error('rate-limited'); e.rate=true; e.retryAfter=ra; throw e; }
-  return r;
+  let lastErr=null;
+  for(let attempt=0; attempt<3; attempt++){
+    const tok=await getAccessToken();
+    const headers={Authorization:'Bearer '+tok};
+    if(body) headers['Content-Type']='application/json';
+    let r;
+    try{ r=await fetch('https://api.spotify.com/v1'+pathq,
+      {method,headers,body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(12000)}); }
+    catch(e){ lastErr=e; await new Promise(z=>setTimeout(z,600*(attempt+1))); continue; }   // network blip / timeout
+    if(r.status===429){ const ra=parseInt(r.headers.get('retry-after')||'10',10);
+      backoffUntil=Date.now()+(ra+1)*1000; const e=new Error('rate-limited'); e.rate=true; e.retryAfter=ra; throw e; }
+    if(r.status===401 && attempt<2){ accessTok=null; accessExp=0; continue; }               // stale token: refresh and retry
+    if(r.status>=500 && attempt<2){ lastErr=new Error('spotify-'+r.status); await new Promise(z=>setTimeout(z,600*(attempt+1))); continue; }
+    return r;
+  }
+  throw lastErr||new Error('spotify-unreachable');
 }
 
 /* ------- playback controls ------- */
@@ -112,18 +132,33 @@ function normPlaylist(x){
   return id.replace(/\?.*$/,'').replace(/[^A-Za-z0-9]/g,'') || null;
 }
 async function findDevice(){
-  const r=await api('/me/player/devices'); const j=await r.json();
+  const r=await api('/me/player/devices');
+  if(!r.ok) throw new Error('devices-failed:'+r.status);   // an API error is NOT "device offline" — don't restart the stream over it
+  const j=await r.json();
   return (j.devices||[]).find(d=>d.name===DEVICE_NAME) || null;
 }
-async function playPlaylist(playlist, shuffle){
+// After a stream restart the Connect device takes ~10-15s to re-register; wait for it instead of failing the tick.
+async function findDeviceWait(ms=0){
+  const end=Date.now()+ms;
+  for(;;){
+    const d=await findDevice(); if(d||Date.now()>=end) return d;
+    await new Promise(z=>setTimeout(z,2500));
+  }
+}
+async function playPlaylist(playlist, shuffle, waitMs=0){
   const id=normPlaylist(playlist);
   if(!id) throw new Error('bad-playlist');
-  const dev=await findDevice();
+  const dev=await findDeviceWait(waitMs);
   if(!dev){ const e=new Error('device-offline'); e.code='device-offline'; throw e; }
   try{ await api(`/me/player/shuffle?state=${shuffle?'true':'false'}&device_id=${dev.id}`,{method:'PUT'}); }catch(e){}
-  const pr=await api(`/me/player/play?device_id=${dev.id}`,{method:'PUT',body:{context_uri:'spotify:playlist:'+id}});
+  let pr=await api(`/me/player/play?device_id=${dev.id}`,{method:'PUT',body:{context_uri:'spotify:playlist:'+id}});
+  if(pr.status===404 || pr.status===403){   // device listed but not actually reachable (stale Connect entry): retry once after a beat
+    await new Promise(z=>setTimeout(z,2000));
+    pr=await api(`/me/player/play?device_id=${dev.id}`,{method:'PUT',body:{context_uri:'spotify:playlist:'+id}});
+    if(pr.status===404){ const e=new Error('device-offline'); e.code='device-offline'; throw e; }
+  }
   // Spotify relays player commands to Connect devices and answers 200/202/204 — accept any 2xx, not just 204/202.
-  if(!pr.ok){ const t=await pr.text(); throw new Error('play-failed:'+pr.status+':'+t.slice(0,120)); }
+  if(!pr.ok){ const t=await pr.text().catch(()=>''); throw new Error('play-failed:'+pr.status+':'+t.slice(0,120)); }
   // loop the playlist forever: when it reaches the end, repeat the whole context (essential for 24/7 signage)
   try{ await api(`/me/player/repeat?state=context&device_id=${dev.id}`,{method:'PUT'}); }catch(e){}
   npAt=0; queueAt=0; // invalidate now-playing + queue caches so the UI reflects the new track/queue next tick
@@ -168,16 +203,32 @@ async function seek(positionMs){
 }
 
 /* ------- playlists (cached 5 min so the dropdown never rate-limits) ------- */
-let plCache=null, plAt=0;
-async function getPlaylists(){
-  if(plCache && Date.now()-plAt<300000) return plCache;
-  const r=await api('/me/playlists?limit=50');
-  if(!r.ok) throw new Error('playlists-failed:'+r.status);
-  const j=await r.json();
-  plCache=(j.items||[]).map(p=>({id:p.id,name:p.name,tracks:(p.tracks||{}).total||0,
-    image:((p.images||[])[0]||{}).url||null,owner:(p.owner||{}).display_name||''}));
-  plAt=Date.now();
-  return plCache;
+let plCache=null, plAt=0, plInflight=null;
+async function fetchPlaylists(){
+  // Follow `next` so accounts with >50 playlists get all of them (capped at 500 as a sanity bound); skip the
+  // null entries Spotify sometimes returns; read the track total from either `tracks` (old) or `items` (new API shape).
+  const out=[]; let url='/me/playlists?limit=50';
+  for(let page=0; url && page<10; page++){
+    const r=await api(url);
+    if(!r.ok) throw new Error('playlists-failed:'+r.status);
+    const j=await r.json();
+    for(const p of (j.items||[])){
+      if(!p||!p.id) continue;
+      const total=((p.items&&p.items.total)!=null?p.items.total:((p.tracks||{}).total))||0;
+      out.push({id:p.id,name:p.name||'(untitled)',tracks:total,
+        image:((p.images||[])[0]||{}).url||null,owner:(p.owner||{}).display_name||(p.owner||{}).id||''});
+    }
+    url=j.next ? j.next.replace(/^https:\/\/api\.spotify\.com\/v1/,'') : null;
+  }
+  return out;
+}
+async function getPlaylists(force=false){
+  if(!force && plCache && Date.now()-plAt<300000) return plCache;
+  if(plInflight) return plInflight;
+  plInflight=fetchPlaylists().then(list=>{ plCache=list; plAt=Date.now(); return list; })
+    .catch(e=>{ if(plCache) return plCache; throw e; })      // Spotify hiccup/429: keep serving the last good list rather than an empty dropdown
+    .finally(()=>{ plInflight=null; });
+  return plInflight;
 }
 
 /* Resolve a playback context (playlist) to a display name WITHOUT spamming the Web API:
@@ -264,8 +315,18 @@ function sanitizeBlock(b){
   return { id:String(b.id||('b'+Date.now().toString(36)+Math.floor(Math.random()*1e6).toString(36))),
     day, start, end, playlist:pl, name:String(b.name||'').slice(0,80), shuffle:!!b.shuffle };
 }
-function loadStore(){ try{ return migrateStore(JSON.parse(fs.readFileSync(SCHED_FILE,'utf8'))); }catch(e){ return {version:2,enabled:true,blocks:[]}; } }
-function saveStore(store){ try{ fs.mkdirSync(CONFIG_DIR,{recursive:true}); fs.writeFileSync(SCHED_FILE,JSON.stringify(store,null,2),{mode:0o600}); }catch(e){} }
+function loadStore(){
+  for(const f of [SCHED_FILE, SCHED_FILE+'.bak']){          // a corrupt/missing main file falls back to the last good backup
+    try{ return migrateStore(JSON.parse(fs.readFileSync(f,'utf8'))); }catch(e){}
+  }
+  return {version:2,enabled:true,blocks:[]};
+}
+function saveStore(store){
+  try{ fs.mkdirSync(CONFIG_DIR,{recursive:true});
+    try{ fs.copyFileSync(SCHED_FILE, SCHED_FILE+'.bak'); }catch(e){}   // keep the previous version as a safety net
+    writeFileAtomic(SCHED_FILE,JSON.stringify(store,null,2),0o600); return true;
+  }catch(e){ console.error('[sched] save failed:',e.message); return false; }
+}
 
 let schedLog=[];
 function slog(msg){ schedLog.unshift({ts:Date.now(),msg}); schedLog=schedLog.slice(0,25); console.log('[sched]',msg); }
@@ -284,9 +345,12 @@ function activeBlock(store, now){
    from track 1. A dashboard play/pause arms a manual-override window (noteManual); it is only cleared
    when the active slot GENUINELY changes (gap<->block or block->different block), never by a mere
    re-evaluation (resetSlot), so a schedule edit can't cancel an in-effect manual pause. */
+const MANUAL_FILE=path.join(CONFIG_DIR,'manual-override.json');   // survives a dashboard restart (it used to be forgotten, so the scheduler stomped manual picks)
 let lastSlotKey=null, manualUntil=0, reconcileBusy=false;
+try{ manualUntil=Number(JSON.parse(fs.readFileSync(MANUAL_FILE,'utf8')).until)||0; }catch(e){}
 const MANUAL_WINDOW=4*60*60*1000;
-function noteManual(){ manualUntil=Date.now()+MANUAL_WINDOW; }
+function persistManual(){ try{ writeFileAtomic(MANUAL_FILE,JSON.stringify({until:manualUntil}),0o600); }catch(e){} }
+function noteManual(){ manualUntil=Date.now()+MANUAL_WINDOW; persistManual(); }
 function resetSlot(){ lastSlotKey=null; }   // force the next tick to re-evaluate (without treating it as a genuine slot change)
 
 /* Self-heal watchdog: librespot's dealer websocket occasionally dies without reconnecting
@@ -296,16 +360,47 @@ function resetSlot(){ lastSlotKey=null; }   // force the next tick to re-evaluat
    trigger a restart loop; ~10s after a restart librespot re-authenticates and re-registers the
    device (observed), well within the next 15s reconcile tick, so no extra retry logic is needed. */
 let lastStreamHeal=0;
-const STREAM_HEAL_COOLDOWN=5*60*1000;
-async function healStream(){
+const STREAM_HEAL_COOLDOWN=3*60*1000;
+async function healStream(reason='Signage device offline'){
   const now=Date.now();
-  if(now-lastStreamHeal<STREAM_HEAL_COOLDOWN) return;
+  if(now-lastStreamHeal<STREAM_HEAL_COOLDOWN) return false;
   lastStreamHeal=now;
-  slog('⟳ Signage device offline — restarting spotify-stream.service to recover');
+  slog(`⟳ ${reason} — restarting spotify-stream.service to recover`);
   const r=await sh(`${USERENV} systemctl --user restart spotify-stream.service`, 15000);
   slog(r.err ? `✗ spotify-stream.service restart failed: ${(r.stderr||r.err.message||'').slice(0,120)}`
              : '✓ spotify-stream.service restarted — should rejoin as a Connect device within ~15s');
+  npAt=0; queueAt=0; stall={key:null,progress:0,at:0,n:0};
+  return !r.err;
 }
+
+/* Stall detector: Spotify can report "playing" while librespot has actually wedged (audio-key timeouts, a dead
+   Spirc, a dropped session) — the progress stops advancing and the sign goes silent although nothing looks wrong.
+   Compare the REAL (un-extrapolated) progress between ticks; when it stops moving, escalate:
+   re-issue the playlist (~30s) -> restart the stream pipeline (~75s). */
+let stall={key:null,progress:0,at:0,n:0};
+function checkStall(p){
+  if(!p || p.state!=='playing' || !p.duration){ stall={key:null,progress:0,at:0,n:0}; return 0; }
+  const key=p.trackId||p.track, now=Date.now();
+  if(stall.key!==key || p.progress<stall.progress-2000){ stall={key,progress:p.progress,at:now,n:0}; return 0; }   // new track / seek back
+  const moved=p.progress-stall.progress, wall=now-stall.at;
+  if(wall<10000) return stall.n;                                  // too soon to judge
+  stall.n = (moved < wall*0.3) ? stall.n+1 : 0;                   // advanced <30% of real time => frozen
+  stall.progress=p.progress; stall.at=now;
+  return stall.n;
+}
+/* Ground truth from the relay (it writes this file once a second): when did REAL PCM last arrive from librespot,
+   and is the ffmpeg->Icecast uplink up? Spotify's own progress keeps ticking even if librespot has wedged, so this is
+   the only reliable "is audio actually flowing" signal. Absent/stale (older relay, pipeline down) => null. */
+const RELAY_STATS=`/run/user/${UID}/signage-relay.json`;
+function relayFlow(){
+  try{ const j=JSON.parse(fs.readFileSync(RELAY_STATS,'utf8'));
+    if(!j.ts || Date.now()/1000-j.ts>10) return null;
+    const ref=j.last_audio||j.started||j.ts;
+    return {encoderUp:!!j.encoder_up, silentFor:Math.max(0,Date.now()/1000-ref), hadAudio:!!j.last_audio};
+  }catch(e){ return null; }
+}
+let lastFailLog=0;
+function slogFail(msg){ if(Date.now()-lastFailLog>5*60*1000){ lastFailLog=Date.now(); slog(msg); } }   // surface repeating failures, without flooding the log
 
 async function reconcile(){
   if(reconcileBusy) return; reconcileBusy=true;
@@ -321,24 +416,35 @@ async function reconcile(){
     const changed = slotKey!==lastSlotKey;
     // a genuine slot change reclaims control from any manual override — but only when we already had a
     // real prior slot (lastSlotKey!==null); after resetSlot()/startup we re-evaluate without clearing it.
-    if(changed && lastSlotKey!==null) manualUntil=0;
+    if(changed && lastSlotKey!==null && manualUntil){ manualUntil=0; persistManual(); }
     lastSlotKey=slotKey;
 
     if(Date.now()<manualUntil) return;                     // inside a manual-override window — leave playback alone
-    const p=await nowPlaying();                            // cached (~3s) — cheap; used only to detect drift
+    const p=await nowPlaying(true);                        // fresh read each tick (every 15s) — drift + stall detection need real, un-extrapolated progress
+    if(p && (p.state==='error'||p.state==='ratelimited')) return;   // can't see Spotify right now — don't guess; act next tick
+    if(p && p.warn) return;                                // stale/extrapolated snapshot — wait for a real read before changing anything
+    let stalled=checkStall(p);
+    const flow=relayFlow();
+    if(flow && p && p.state==='playing' && p.device===DEVICE_NAME){      // Spotify says playing but no real audio is reaching the encoder
+      const sec=flow.silentFor; stalled=Math.max(stalled, sec>=75?5:(sec>=25?2:0)); }
     if(block){
       const onSignage = !!(p && p.device===DEVICE_NAME);   // is playback actually on OUR device (not a phone)?
       const ctxMatch  = !!(p && p.contextId===block.playlist);
-      if(ctxMatch && onSignage && p.state==='playing'){ if(p.repeat!=='context') await setRepeatContext(); return; }  // correct — ensure it loops, never restart
+      if(ctxMatch && onSignage && p.state==='playing'){
+        if(stalled>=5){ await healStream('Playback frozen (no progress for ~75s)'); return; }                          // re-play didn't help => bounce the pipeline
+        if(stalled>=2){ slogFail(`⚠ playback frozen — re-issuing "${block.name||block.playlist}"`); try{ await playPlaylist(block.playlist, block.shuffle); }catch(e){} return; }
+        if(p.repeat!=='context') await setRepeatContext(); return; }  // correct — ensure it loops, never restart
       if(ctxMatch && onSignage && p.state==='paused'){ try{ await resumePlayback(); }catch(e){} return; }             // resume in place, keep position
       if(ctxMatch && !onSignage){                          // right playlist but drifted to another device (Spotify Jam / phone) => reclaim it, keeping position
         try{ if(await transferToSignage()){ await setRepeatContext(); slog(`▶ reclaimed playback on Signage (was on "${(p&&p.device)||'another device'}")`); } }catch(e){}
         return;
       }
-      try{ const r=await playPlaylist(block.playlist, block.shuffle); if(changed) slog(`▶ "${block.name||r.playlist}" started (scheduled)`); } // idle / wrong context => start the scheduled playlist
+      try{ const r=await playPlaylist(block.playlist, block.shuffle); if(changed||lastFailLog) slog(`▶ "${block.name||r.playlist}" started (scheduled)`); lastFailLog=0; } // idle / wrong context => start the scheduled playlist
       catch(e){
         if(changed) slog(`✗ block "${block.name||block.playlist}" failed: ${e.code||e.message}`);
-        if(e.code==='device-offline') await healStream();   // self-heal: see healStream() above
+        else slogFail(`✗ block "${block.name||block.playlist}" still failing: ${e.code||e.message}`);
+        if(e.code==='device-offline'){ if(await healStream()){                      // self-heal: see healStream() above
+          try{ await playPlaylist(block.playlist, block.shuffle, 40000); slog(`▶ "${block.name||block.playlist}" started after recovery`); lastFailLog=0; }catch(e2){} } }  // wait for the device to re-register, then start — no 15s dead air
       }
     } else {
       if(p && p.state==='playing'){ try{ await pausePlayback(); if(changed) slog('⏸ paused — no block scheduled'); }catch(e){} }  // gap: keep it silent
@@ -441,19 +547,21 @@ function liveNp(p){
     return Object.assign({},p,{progress:Math.min(p.duration,(p.progress||0)+(Date.now()-npAt))});
   return p;
 }
-async function nowPlaying(){
-  if(npAt && Date.now()-npAt<NP_TTL) return liveNp(np);
+async function nowPlaying(fresh=false){
+  if(!fresh && npAt && Date.now()-npAt<NP_TTL) return liveNp(np);
   if(!authStatus().connected){ np={state:'unlinked'}; npAt=Date.now(); npGood=null; return np; }
   try{
     const r=await api('/me/player');
     if(r.status===204){ np={state:'idle'}; npAt=Date.now(); npGood=null; return np; }
-    if(!r.ok){ np={state:'idle'}; npAt=Date.now(); npGood=null; return np; }
+    // Any OTHER failure (5xx, 401, 403…) is an API problem, not "nothing is playing". Reporting idle here made the
+    // scheduler think the playlist had stopped and restart it from track 1 — keep the last good state instead.
+    if(!r.ok){ if(npGood) return liveNp(Object.assign({},npGood,{warn:'stale'})); np={state:'error'}; npAt=Date.now(); return np; }
     const j=await r.json(); const it=j.item||{};
     const imgs=((it.album||{}).images||[]);
     const ctx=j.context||{}; let contextType=ctx.type||null, contextId=null;
     if(ctx.uri){ const cm=String(ctx.uri).match(/spotify:playlist:([A-Za-z0-9]+)/); if(cm){ contextType='playlist'; contextId=cm[1]; } }
     const contextName=await resolveContextName(contextType,contextId);
-    np={ state:j.is_playing?'playing':'paused', track:it.name||null,
+    np={ state:j.is_playing?'playing':'paused', track:it.name||null, trackId:it.id||it.uri||null,
       artists:(it.artists||[]).map(a=>a.name).join(', '), album:(it.album||{}).name||null,
       art:(imgs[0]||{}).url||null, progress:j.progress_ms||0, duration:it.duration_ms||0,
       device:(j.device||{}).name||null, shuffle:!!j.shuffle_state, repeat:j.repeat_state||'off',
@@ -465,7 +573,7 @@ async function nowPlaying(){
     if(e.rate && npGood) return liveNp(Object.assign({},npGood,{warn:'ratelimited'}));
     if(e.unlinked){ np={state:'unlinked'}; npAt=Date.now(); npGood=null; return np; }
     if(npGood) return liveNp(Object.assign({},npGood,{warn:'stale'}));
-    np = e.rate ? {state:'ratelimited'} : {state:'idle'}; npAt=Date.now(); return np;
+    np = e.rate ? {state:'ratelimited'} : {state:'error'}; npAt=Date.now(); return np;
   }
 }
 
@@ -487,7 +595,7 @@ async function fullStatus(){
     icecast:{up:ice.up, serverStart:ice.serverStart},
     source: src?{active:true, bitrate:src.bitrate||STREAM_BITRATE, mount:src.mount}:{active:false},
     streamBitrate:STREAM_BITRATE, hostStart:new Date(BOOT_MS).toISOString(), version:VERSION,
-    audience, audienceCount:audience.length, nowplaying:playing,
+    audience, audienceCount:audience.length, nowplaying:playing, flow:relayFlow(),
     host:HOST_IP, streamUrl:`http://${HOST_IP}:${ICE_PORT}${MOUNT}`
   };
 }
@@ -549,8 +657,10 @@ app.post('/api/restart-services',async(req,res)=>{
   if(restarting) return res.status(409).json({error:'restart-in-progress'});
   restarting=true; setTimeout(()=>{ restarting=false; },30000);
   const results={};
-  const ice=await sh('sudo -n systemctl restart icecast2',20000);
-  results.icecast2=ice.err?('failed: '+(ice.stderr||ice.err.message)):'restarted';
+  // Icecast is only restarted on explicit request ({icecast:true}): the relay reconnects the source by itself, and
+  // bouncing Icecast drops every listener (BrightSign/Sonos) for no benefit in the normal case.
+  const ice=(req.body&&req.body.icecast===true) ? await sh('sudo -n systemctl restart icecast2',20000) : {err:null};
+  results.icecast2=(req.body&&req.body.icecast===true)?(ice.err?('failed: '+(ice.stderr||ice.err.message)):'restarted'):'left running';
   const st=await sh(`${USERENV} systemctl --user restart spotify-stream.service`,20000);
   results.stream=st.err?('failed: '+(st.stderr||st.err.message)):'restarted';
   svcCache=null; iceCache=null; lrCache=null;

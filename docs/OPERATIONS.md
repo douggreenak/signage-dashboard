@@ -168,12 +168,16 @@ sudo systemctl stop    icecast2
 sudo systemctl start   icecast2
 ```
 
-Restarting Icecast tears down the mount, so `spotify-stream` loses its source connection.
-After Icecast comes back, restart the stream so ffmpeg reconnects:
+Restarting Icecast tears down the mount, but you no longer need to restart the stream afterwards:
+`relay.py` owns the ffmpeg uplink and reconnects it automatically (1s → 15s back-off) while librespot
+keeps playing. The dashboard's "Restart services" button leaves Icecast alone (it only restarts it if the
+API is called with `{"icecast":true}`).
 
-```bash
-sudo systemctl restart icecast2 && systemctl --user restart spotify-stream.service
-```
+**Self-healing summary:** the relay respawns a dead/stalled ffmpeg; it writes
+`/run/user/1000/signage-relay.json` (last real audio, encoder up); the scheduler uses that plus Spotify's
+progress to detect a frozen player (re-issues the playlist after ~25s, restarts the stream after ~75s);
+a Spotify API error is never mistaken for "nothing playing"; manual overrides survive dashboard restarts
+(`manual-override.json`); `schedules.json` is written atomically with a `.bak`.
 
 ---
 
