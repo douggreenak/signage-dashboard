@@ -146,6 +146,7 @@ async function findDeviceWait(ms=0){
   }
 }
 async function playPlaylist(playlist, shuffle, waitMs=0){
+  shuffle=true;   // shuffle is ALWAYS on (policy) — regardless of what the caller/UI/block says
   const id=normPlaylist(playlist);
   if(!id) throw new Error('bad-playlist');
   const dev=await findDeviceWait(waitMs);
@@ -175,6 +176,10 @@ async function resumePlayback(){
   const ok=r.ok; if(ok) npAt=0; return {ok};
 }
 // force repeat=context so a playlist loops back to the start when it ends (24/7 signage never stops)
+async function setShuffleOn(){
+  try{ const dev=await findDevice(); const q=dev?('&device_id='+dev.id):'';
+    await api('/me/player/shuffle?state=true'+q,{method:'PUT'}); npAt=0; }catch(e){}
+}
 async function setRepeatContext(){
   try{ const dev=await findDevice(); const q=dev?('&device_id='+dev.id):'';
     await api('/me/player/repeat?state=context'+q,{method:'PUT'}); }catch(e){}
@@ -302,7 +307,7 @@ async function getQueue(){
    The old fire-at-a-time schedule format is obsolete and migrated to an empty timeline. */
 function migrateStore(raw){
   if(raw && !Array.isArray(raw) && typeof raw==='object')
-    return {version:2, enabled:raw.enabled!==false, blocks:Array.isArray(raw.blocks)?raw.blocks:[]};
+    return {version:2, enabled:raw.enabled!==false, blocks:Array.isArray(raw.blocks)?raw.blocks.map(b=>Object.assign({},b,{shuffle:true})):[]};
   return {version:2, enabled:true, blocks:[]};   // old array format (or garbage) => fresh timeline
 }
 function sanitizeBlock(b){
@@ -313,7 +318,7 @@ function sanitizeBlock(b){
   if(end<=start) return null;
   const pl=normPlaylist(b.playlist); if(!pl) return null;
   return { id:String(b.id||('b'+Date.now().toString(36)+Math.floor(Math.random()*1e6).toString(36))),
-    day, start, end, playlist:pl, name:String(b.name||'').slice(0,80), shuffle:!!b.shuffle };
+    day, start, end, playlist:pl, name:String(b.name||'').slice(0,80), shuffle:true };
 }
 function loadStore(){
   for(const f of [SCHED_FILE, SCHED_FILE+'.bak']){          // a corrupt/missing main file falls back to the last good backup
@@ -433,8 +438,8 @@ async function reconcile(){
       if(ctxMatch && onSignage && p.state==='playing'){
         if(stalled>=5){ await healStream('Playback frozen (no progress for ~75s)'); return; }                          // re-play didn't help => bounce the pipeline
         if(stalled>=2){ slogFail(`⚠ playback frozen — re-issuing "${block.name||block.playlist}"`); try{ await playPlaylist(block.playlist, block.shuffle); }catch(e){} return; }
-        if(p.repeat!=='context') await setRepeatContext(); return; }  // correct — ensure it loops, never restart
-      if(ctxMatch && onSignage && p.state==='paused'){ try{ await resumePlayback(); }catch(e){} return; }             // resume in place, keep position
+        if(!p.shuffle) await setShuffleOn(); if(p.repeat!=='context') await setRepeatContext(); return; }  // correct — ensure it loops, never restart
+      if(ctxMatch && onSignage && p.state==='paused'){ try{ await resumePlayback(); if(!p.shuffle) await setShuffleOn(); }catch(e){} return; }             // resume in place, keep position
       if(ctxMatch && !onSignage){                          // right playlist but drifted to another device (Spotify Jam / phone) => reclaim it, keeping position
         try{ if(await transferToSignage()){ await setRepeatContext(); slog(`▶ reclaimed playback on Signage (was on "${(p&&p.device)||'another device'}")`); } }catch(e){}
         return;

@@ -839,7 +839,7 @@ html[data-theme="dark"] body::before{background:radial-gradient(1200px 560px at 
         </div>
         <div class="field">
           <label>&nbsp;</label>
-          <label class="switch"><input type="checkbox" id="pl-shuffle"><span class="track"></span>Shuffle</label>
+          <label class="switch"><input type="checkbox" id="pl-shuffle" checked disabled title="Shuffle is always on"><span class="track"></span>Shuffle</label>
         </div>
         <div class="field" style="flex:1"></div>
         <button class="btn primary big" id="playbtn"><span class="msr" style="font-size:18px">play_arrow</span>Play now</button>
@@ -1284,7 +1284,7 @@ function onUp(e){
     if(!d.moved){ s=d.anchor; en=clampv(s+60,d.lo,d.hi); if(en-s<SNAP) s=clampv(en-60,d.lo,d.hi); }  // pure click/tap (no drag) => ~1h default
     if(en-s<SNAP){ renderCols(); return; }
     const nb={id:'b'+Date.now().toString(36)+Math.floor(Math.random()*1e6).toString(36),
-      day:d.day,start:s,end:en,playlist:brush,name:plName(brush),shuffle:false};
+      day:d.day,start:s,end:en,playlist:brush,name:plName(brush),shuffle:true};
     blocks.push(nb); selBlockId=nb.id; saveBlocks(); renderCols();
     try{ if(!localStorage.getItem('af-sched-taught')){ localStorage.setItem('af-sched-taught','1'); openPop(nb.id); } }catch(e){}  // teach the editor on the very first block
 
@@ -1402,7 +1402,7 @@ function saveBlocks(){
   saveT=setTimeout(async()=>{
     const seq=editSeq;                                     // this payload reflects every edit up to now
     try{
-      const payload=blocks.map(b=>({id:b.id,day:b.day,start:b.start,end:b.end,playlist:b.playlist,name:b.name,shuffle:!!b.shuffle}));
+      const payload=blocks.map(b=>({id:b.id,day:b.day,start:b.start,end:b.end,playlist:b.playlist,name:b.name,shuffle:true}));
       const r=await fetch('/api/schedules',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({blocks:payload})});
       const j=await r.json();
       if(!r.ok){ toast('Could not save schedule'); return; }
